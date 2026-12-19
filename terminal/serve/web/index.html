@@ -16,6 +16,7 @@
     document.documentElement.dataset.theme = t;
   } catch (e) {}
 </script>
+<link rel="stylesheet" href="web/radeon.css">
 </head>
 <body>
 <header class="st-header">
@@ -137,6 +138,7 @@
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
       </div>
 
+<div id="radeon-panel" hidden></div>
       <div class="metrics" id="metrics">
         <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
       </div>
@@ -349,6 +351,7 @@
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
+<script src="web/radeon.js"></script>
 <script src="web/app.js"></script>
 </body>
 </html>

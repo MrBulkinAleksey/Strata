@@ -9346,6 +9346,9 @@ def settings_summary(cfg: dict, port=None) -> str:
             continue                                   # a path: --native, --mtp, --profile ...
         out.append(flag if val is None else f"{flag} {val}")
     srv = [f"{cfg.get('host', '127.0.0.1')}:{port or cfg.get('port', 8080)}"]
+    env = cfg.get("env") or {}
+    if env.get("STRATA_PROMPT_FULL_KV") == "1":
+        srv.append(f"hybrid prefill on GPUs {env.get('HIP_VISIBLE_DEVICES')}, decode on GPU {cfg.get('gpu')}")
     if cfg.get("api_key"):
         srv.append("api key set")
     if cfg.get("open_browser") is False:               # #609
@@ -9414,6 +9417,8 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
         if WIN and not component:
             hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461: also fixes a 0.1.34 install
         amd = amd_gpus()
+        if gpu is None and (cfg.get("env") or {}).get("STRATA_PROMPT_FULL_KV") == "1":
+            warn("Experimental dual-GPU prefill. Long runs have rebooted this PC. No automatic thermal stop.")
         if isinstance(gpu, list):                      # --gpus: saved, this model runs on these cards from now on
             cards = amd_parse_gpus(",".join(str(i) for i in gpu), amd)
             built = [] if component else (engine_archs_hip() or [])
@@ -9421,6 +9426,7 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
             if miss:
                 fail("the installed engine has no code for " + ", ".join(f"{x['name']} ({x['arch']})" for x in miss),
                      "set it up for these cards: ./setup.sh --setup --backend hip --gpus " + ",".join(map(str, gpu)))
+            clear_prompt_replica(cfg)
             cfg["gpu"], cfg["gpus_asked"], cfg["gpus_by"] = gpu, True, "person"
             cfg["layer_split"] = layer_split or cfg.get("layer_split") or "auto"
             split_budget(cfg, yes, True)               # #498: before it is saved (asks when the RAM is short, #737)
@@ -12998,6 +13004,60 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if ready else None
 
 
+def clear_prompt_replica(cfg):
+    """Do not carry the local two-card visibility mask into another GPU mode."""
+    env = cfg.get("env") or {}
+    if env.get("STRATA_PROMPT_REPLICA"):
+        for key in ("STRATA_PROMPT_REPLICA", "STRATA_PROMPT_FULL_KV", "HIP_VISIBLE_DEVICES"):
+            env.pop(key, None)
+
+
+def qwen4_local_split(a, backend, amd, cfg):
+    """Select the local HIP engine after the wizard has merged saved options."""
+    clear_prompt_replica(cfg)
+    if backend != "hip" or not getattr(a, "gpus", None) or getattr(a, "_roles", None):
+        return
+    cards = amd_parse_gpus(a.gpus, amd)
+    archs = [card["arch"] for card in cards]
+    if set(archs) != {"gfx1100", "gfx1200"}:
+        return
+    ids = [card["index"] for card in cards]
+    split = getattr(a, "layer_split", None)
+    root = ROOT.parent / "build-dual"
+    engine = root / "strata"
+    args = cfg["args"]
+    local = (cfg.get("model_name") == "qwen4-35b-a3b-ukisai-gsq-rco-iq3_s"
+             and archs == ["gfx1100", "gfx1200"] and not split)
+    if local:
+        resident = flag_value(args, "--kv-resident")
+        compatible = (cfg.get(qwen4_family.MTP_CONFIG_KEY) and cfg.get("mtp") is not False
+                      and cfg.get(qwen4_family.MTP_MODE_KEY) != "off"
+                      and not cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+                      and not any(cfg.get(k) for k in ("batch", "split_serve", "replicas", "gpu_roles"))
+                      and not set(args).intersection({"--batch", "--layer-split", "--peer-device", "--loop-adapter", "--draft"})
+                      and "--native" in args and flag_value(args, "--kv") == "int8"
+                      and flag_value(args, "--prefill") == "4096"
+                      and resident and resident.isdecimal() and int(resident) > 0)
+        if compatible:
+            engine = root / "hybrid" / "long" / "strata"
+            # One logical decode device prevents the server adding --layer-split.
+            # HIP still sees the suffix replica as device 1.
+            cfg.pop("layer_split", None)
+            cfg.setdefault("env", {}).update(HIP_VISIBLE_DEVICES=",".join(map(str, ids)),
+                                              STRATA_PROMPT_REPLICA="24", STRATA_PROMPT_FULL_KV="1")
+            ok(f"Hybrid prefill: GPU {ids[0]} + GPU {ids[1]} (24/16), full suffix KV, decode on GPU {ids[0]}")
+        else:
+            warn("Hybrid prefill unavailable for these settings. Using the regular layer split.")
+            split = "auto"
+    if not engine.is_file() or not os.access(engine, os.X_OK):
+        fail(f"Missing local Qwen4 HIP engine: {engine}", "See docs/RADEON_HYBRID.md or select one GPU.")
+    cfg.update(gpus_asked=True, gpus_by="person", exe=str(engine), lib_dirs=["/opt/rocm/lib"])
+    if local and not split:
+        cfg["gpu"] = ids[0]
+    else:
+        cfg.update(gpu=ids, layer_split=split or "auto")
+
+
 def qwen4_card_keys(a, gpu) -> dict:
     """The card keys of a Qwen4 run config, the same for the GGUF builds and the .strata tiers on the main route: the roles of the cards (the Cards
     step), else `"gpu": N` + `"gpus_asked"` when the PC has more than one card or the person named one (--gpu N), else none (one card: the engine's
@@ -13265,7 +13325,13 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["api_key"] = a.api_key
     if a.browser is not None:
         cfg["open_browser"] = a.browser
-    write_setup_config(cfg_path, cfg, adopted_cfg, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_path is not None and mtp_rt is not None))
+    clean = qwen4_off_cleaner(a, loop_on, sidecar_used=sidecar_path is not None and mtp_rt is not None)
+
+    def finish_gguf(config):
+        clean(config)
+        qwen4_local_split(a, backend, amd, config)
+
+    write_setup_config(cfg_path, cfg, adopted_cfg, explicit_args(a), after_carry=finish_gguf)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()
@@ -16742,7 +16808,7 @@ def main() -> int:
         multi = sel if len(sel) > 1 else []
         a.gpu = gpu["index"] if len(amd) > 1 else a.gpu
         if multi:
-            ok("GPUs: " + " + ".join(gpu_name(x) for x in chosen) + " together (the model's layers are split across them)")
+            ok("Selected GPUs: " + " + ".join(gpu_name(x) for x in chosen))
         ok(f"GPU: {gpu['name']}, {amd_mem_text(gpu) if gpu.get('uma') else format(gpu['vram_gb'], '.1f') + ' GB VRAM'}, "
            f"{gpu['arch']} (AMD: docs/{'STRIX_HALO' if is_strix_halo(gpu) else 'AMD_HIP'}.md)")
         if WIN and str(gpu.get("arch") or "").startswith("gfx12"):   # only a pointer; no default changes

@@ -12,6 +12,7 @@ A background thread samples once a second and keeps the last 60 readings of each
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
+import glob
 
 import collections
 import ctypes
@@ -156,11 +157,19 @@ class _Amd:
 
     def __init__(self, index=0, sysfs=None):
         self.dev = amd_device_dir(index, sysfs)
+        self.model = self._model_name()
+        self.extra_temps = {}
         self.hwmon = None
         if self.dev:
             try:
                 hw = sorted(os.listdir(os.path.join(self.dev, "hwmon")))
                 self.hwmon = os.path.join(self.dev, "hwmon", hw[0]) if hw else None
+                if self.hwmon:
+                    for label in glob.glob(os.path.join(self.hwmon, "temp*_label")):
+                        with open(label, encoding="utf-8") as f:
+                            key = {"junction": "hotspot", "mem": "mem_temp"}.get(f.read().strip())
+                        if key:
+                            self.extra_temps[key] = label[:-5] + "input"
             except OSError:
                 pass
 
@@ -176,10 +185,26 @@ class _Amd:
             return None
 
     def name(self):
+        return self.model
+
+    def _model_name(self):
         try:
             with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
                 return f.read().strip() or "AMD Radeon"
         except (OSError, TypeError):
+            # Linux often exposes only PCI device and revision IDs.
+            try:
+                ids = []
+                for key in ("device", "revision"):
+                    with open(os.path.join(self.dev, key), encoding="ascii") as f:
+                        ids.append(f.read().strip().lower().removeprefix("0x"))
+                with open("/usr/share/libdrm/amdgpu.ids", encoding="utf-8") as f:
+                    for line in f:
+                        parts = [v.strip() for v in line.split(",", 2)]
+                        if len(parts) == 3 and [v.lower() for v in parts[:2]] == ids:
+                            return parts[2]
+            except (OSError, TypeError, UnicodeError):
+                pass
             return "AMD Radeon"
 
     @staticmethod
@@ -260,6 +285,10 @@ class _Amd:
         if self.hwmon:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None
+            for key, path in self.extra_temps.items():
+                value = self._int(path)
+                out[key] = value / 1000 if value is not None else None
+            out["fan_rpm"] = self._int(os.path.join(self.hwmon, "fan1_input"))
             p = self._int(os.path.join(self.hwmon, "power1_average"))
             if p is None:
                 p = self._int(os.path.join(self.hwmon, "power1_input"))
@@ -1943,7 +1972,11 @@ class Telemetry:
         s = {}
         if self.gpu.ok():
             reads = [(i, g.read()) for i, g in self.gpus]
-            g = dict(reads[0][1])
+            sensors = [dict(index=i, name=reader.name(), **r) for (i, r), (_, reader) in zip(reads, self.gpus)
+                       if isinstance(reader, _Amd) and reader.hwmon]
+            if sensors:
+                s["radeons"] = sensors
+            g = {k: v for k, v in reads[0][1].items() if k not in ("hotspot", "mem_temp", "fan_rpm")}
             if len(reads) > 1:
                 def vals(k):
                     return [r[k] for _, r in reads if r.get(k) is not None]
@@ -2021,6 +2054,9 @@ class Telemetry:
                 continue
             with self.lock:
                 self.now = s
+                for card in s.get("radeons", []):
+                    for key in ("util", "hotspot"):
+                        self.hist[f"radeon_{card['index']}_{key}"].append(card.get(key))
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
                           "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)

@@ -1,0 +1,13 @@
+#radeon-panel:not([hidden]) {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:16px;margin-block:12px}
+#radeon-panel article {background:var(--st-surface);color:var(--st-ink);padding:16px 20px;border:1px solid var(--st-line);border-radius:var(--st-r-md);font-variant-numeric:tabular-nums}
+#radeon-panel header {display:flex;align-items:center;justify-content:space-between;gap:8px;position:static;background:none;padding:0;border:none;height:auto}
+#radeon-panel header small {color:var(--st-accent-text);white-space:nowrap}
+#radeon-panel article>div {display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-block:14px}
+#radeon-panel span,#radeon-panel dt {color:var(--st-ink-muted);font-size:13px}
+#radeon-panel b {display:block;font-size:24px}
+#radeon-panel svg {width:100%;height:34px;display:block;stroke:var(--st-accent);fill:none}
+#radeon-panel path {vector-effect:non-scaling-stroke;stroke-width:2}
+#radeon-panel .warm {color:var(--st-warn-text)}
+#radeon-panel .warm svg {stroke:var(--st-warn)}
+#radeon-panel dl {display:grid;grid-template-columns:1fr auto;gap:5px 8px;margin:0;padding-top:10px;border-top:1px solid var(--st-line);font-size:14px}
+#radeon-panel dd {text-align:right;margin:0}

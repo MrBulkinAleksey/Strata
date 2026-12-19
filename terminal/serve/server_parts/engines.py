@@ -491,6 +491,8 @@ def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
         return []
     args = [str(a) for a in (cfg.get("args") or [])]
     found: list[tuple[int, str]] = []
+    if cfg.get("backend") == "hip" and env.get("STRATA_PROMPT_REPLICA"):
+        found.append((order[1], "prompt replica"))
     for i, a in enumerate(args[:-1]):
         value = args[i + 1]
         ordinal, role = None, None

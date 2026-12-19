@@ -10256,6 +10256,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                               "prefill_gpu": int(pair[0]), "decode_gpu": int(pair[1])}
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+        # A one-run GPU override must also disable the saved HIP prompt replica.
+        if (cfg.get("env") or {}).get("STRATA_PROMPT_REPLICA"):
+            for key in ("STRATA_PROMPT_REPLICA", "STRATA_PROMPT_FULL_KV", "HIP_VISIBLE_DEVICES"):
+                cfg["env"].pop(key, None)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or \

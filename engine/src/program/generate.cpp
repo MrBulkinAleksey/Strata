@@ -2045,6 +2045,9 @@ struct GpuStage {
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+#include "prompt_replica.hpp"
+#endif
 // what a refusal on the RAM guard says it had: "900 MiB available, source cgroup" (the smallest of MemAvailable, the
 // cgroup limits above the engine and --memory-limit-mib; see strata/core/conversation_memory.hpp)
 static std::string ram_note(const std::optional<strata::core::HostMemoryReading>& mem) {
@@ -7819,6 +7822,28 @@ int main(int argc, char** argv) {
         }
         return true;
     };
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+    std::unique_ptr<PromptReplica> replica;
+    if (const char* h = std::getenv("STRATA_PROMPT_REPLICA"); h && std::atoi(h)>0) {
+        const int cut = std::atoi(h);
+        int visible = 0, current = -1;
+        if (cudaGetDeviceCount(&visible) != cudaSuccess || visible < 2 ||
+            cudaGetDevice(&current) != cudaSuccess || current != 0) {
+            std::fprintf(stderr,"hybrid: expose both cards and put the decode GPU first\n");
+            return 1;
+        }
+        if (!o.serve || multi_gpu || o.batch>0 || o.peer_device>=0 || !native_pack || g.n_layers!=40 ||
+            cut<20 || cut>36 || cut%4 || o.prefill_chunk<=0 || !o.kv_resident || o.mtp.empty()) {
+            std::fprintf(stderr,"hybrid: need single Q4 serve with MTP, streamed KV and cut 20..36 multiple of 4\n"); return 1;
+        }
+        replica=std::make_unique<PromptReplica>();
+        auto& st=replica->stage;
+        st.dev=1; st.lb=cut; st.le=g.n_layers;
+        strata::core::OnDevice on(st.dev);
+        if (!load_stage_weights(st,st.lb,st.le,true)) return 1;
+        strata::core::NativeDense::set_layer_range(0,(int)g.n_layers);
+    }
+#endif
     for (size_t i = 0; multi_gpu && i < split_devs.size(); ++i) {
         stages.push_back(std::make_unique<GpuStage>());
         GpuStage& st = *stages.back();
@@ -15105,6 +15130,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: the prompt path reads the experts a helper cache holds from that "
                                  "cache (STRATA_PREFILL_HELPER_SOURCE)\n");
         }
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+        if (replica && !replica->setup(g,o.max_context,K,xcache,o.prefill_chunk,err)) {
+            std::fprintf(stderr,"hybrid setup: %s\n",err.c_str()); return 1;
+        }
+#endif
         strata::prefill::Prefill sp;
         // 149-prefetch STRATA_RAM_ADAPT2=1 (with STRATA_RAM_ADAPT=n, the promotions staged per window): see the window loop
         struct RamAdapt2 {
@@ -15879,6 +15909,16 @@ int main(int argc, char** argv) {
                     return err.find("do not fit") != std::string::npos ? 2 : 1;
                 }
             }
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+            if (replica) {
+                auto& st=replica->stage;
+                strata::core::OnDevice on(st.dev);
+                if (!st.sp.init(st.wt,g,st.ss,srcp,&st.cache,replica->res.data(),o.prefill_chunk,(void*)st.stream,err)) {
+                    std::fprintf(stderr,"hybrid prefill: %s\n",err.c_str());return 1;
+                }
+                sp.set_stage(0,st.lb,&st.sp);
+            }
+#endif
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
             if (share_pool) sp.set_cpu_pool(&pool);
             int cur_dev = 0;
@@ -15893,6 +15933,9 @@ int main(int argc, char** argv) {
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
                 std::fprintf(stderr, "strata serve: prompt room: no prompt path runs on CUDA%d, the drafter's card: the "
                                      "prompt reads with its own ring\n", mtp.device());
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+            if (replica) sp.set_stage(0,g.n_layers,nullptr);
+#endif
             return 0;
         };
         static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
@@ -17854,6 +17897,9 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             // layer-major prefill: a sub-chunk before its super-chunk's end has the super-chunk's state - the
             // checkpoint is taken at that end instead
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+            if (replica && replica->replay) return true;
+#endif
             const bool periodic_checkpoint = o.prompt_cache_every > 0 && done >= pp_next_check && !sp.layer_major_mid();
             // Keep the prefill's existing chunk geometry. One extra near-tail checkpoint
             // can serve a branch whose shared prefix ends before the final cached state.
@@ -26785,6 +26831,18 @@ int main(int argc, char** argv) {
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(q));
+#endif
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+                        if (replica && q==0 && r>=8192 && replica->accepts(r) && !planned && req_imgs.empty() && !conc_read && !kvg.on && !ss.shared_kv && use_mtp
+#ifdef STRATA_HAVE_DFLASH2
+                            && !use_df2
+#endif
+#ifdef STRATA_WITH_LOOP
+                            && !req_la.loaded()
+#endif
+                            )
+                            run_ok=replica->read(sp,ss,g,ids.data(),r,e);
+                        else
 #endif
                         run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }

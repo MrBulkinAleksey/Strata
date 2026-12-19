@@ -5,6 +5,12 @@
   </picture>
 </p>
 
+> **Experimental Radeon fork** · [Build and launch instructions](docs/RADEON_HYBRID.md)
+>
+> Adds dual-GPU prompt processing, single-GPU generation and per-card temperature graphs.
+> **The test PC restarted unexpectedly during two long dual-GPU runs.** The cause remains unknown.
+> The monitor displays readings only. It does not stop the engine.
+
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
 
