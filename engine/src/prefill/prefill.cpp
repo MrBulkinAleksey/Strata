@@ -1250,7 +1250,11 @@ inline bool hcd_exact() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HCD_EXACT"); return e && e[0] == '1'; }();
     return v;
 }
+// Keep the maximum allocation device-independent. Only the running device
+// decides the stride, before normalization writes xn16. A gfx12 replica
+// shares the gfx11 process defaults but must use the ordinary projections.
 inline bool hc_pad() { return pf_hcdown() || hcd_exact(); }
+inline bool hc_pad_current_device() { return hc_pad() && strata_pf_hcdown_available(); }
 // STRATA_QSA_FUSE_NR (default on, =0 runs rms_rows + rope [+ split_q] as separate kernels): the QSA layer's K, query and
 // indexer-query norm + rotary in one pass each (strata::prefill::rms_rope_rows; the same bits as the chain it replaces).
 // STRATA_QSA_FUSE_GATE (default on, =0 keeps the separate gate_attn pass): the attention output gate sigmoid(gate) * O in the
@@ -6418,7 +6422,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     break;
                 }
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+                const int64_t ldx = hc_pad_current_device() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 bool tap_bf16 = false;
@@ -11551,7 +11555,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             if (!wd_q8.data || !wu_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
             wd = &wd_q8; wu = &wu_q8;
         }
-        const int64_t ldx = hc_pad() && T_s >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+        const int64_t ldx = hc_pad_current_device() && T_s >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                             !m.xn16_lo ? D + XN_PAD : D;
         const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;
         if (gr_unfused()) {
