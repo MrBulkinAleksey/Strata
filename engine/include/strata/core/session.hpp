@@ -121,6 +121,17 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 /// (`shared_kv->borrow_scratch == true`, borrowing `share_rope_from` and omitting single-token scratch).
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1, const SharedKvSessionConfig* shared_kv = nullptr);
+// Borrow a contiguous range of base QSA indices. Extra Loop passes stay
+// local. Keep both the backing storage and its address alive through decode.
+struct ExternalIndices {
+    float* base = nullptr;
+    int64_t first = 0, count = 0;
+    uint64_t stride = 0; // bytes per layer
+    uint64_t bytes() const { return stride * count; }
+};
+uint64_t session_init_indexed(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base,
+                              SessionState& s, int64_t layer_lo, int64_t layer_hi,
+                              const SharedKvSessionConfig* shared_kv, const ExternalIndices& indices);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);

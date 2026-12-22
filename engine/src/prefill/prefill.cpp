@@ -5267,9 +5267,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         }
-        const auto loop_plan =
+        auto loop_plan =
             cyc_vis_ != nullptr ? cyc_vis_->steps
                                 : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+        // The hybrid prefix runs only [0, LE), but its decode session owns
+        // all base layers. Keep the extra passes after the full base range,
+        // outside the suffix that GPU 1 exports for decoding.
+        if (loop_on && !cyc_vis_ && next_ && LB == 0 && ss.layer_hi > LE) {
+            const int64_t extra_q = ss.layer_hi / g.qsa_interval - LE / g.qsa_interval;
+            const int64_t extra_g = ss.layer_hi - LE - extra_q;
+            for (auto& step : loop_plan) {
+                if (!step.pass) continue;
+                if (step.qsa_slot >= 0) step.qsa_slot += extra_q;
+                if (step.gdn_slot >= 0) step.gdn_slot += extra_g;
+                if (step.qsa_slot >= ss.qsa_alloc || step.gdn_slot >= ss.gdn_alloc) {
+                    err = "prefill: Loop pass outside the primary session";
+                    return false;
+                }
+            }
+        }
+#endif
 #endif
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;

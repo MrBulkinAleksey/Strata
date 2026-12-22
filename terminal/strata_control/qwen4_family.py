@@ -528,6 +528,21 @@ def loop_source(build) -> str:
     return "gguf" if build in GGUF_BUILDS else "strata"
 
 
+# Experimental local engine only. Leave the packaged GGUF/HIP support
+# matrix unchanged for other binaries, including normal layer splits.
+RADEON_LOOP_BUILD = "UkisAI-GSQ-RCO-IQ3_S"
+
+
+def radeon_loop_config(cfg) -> bool:
+    if not isinstance(cfg, dict) or cfg.get("backend") != "hip":
+        return False
+    env = cfg.get("env") or {}
+    return (build_of_config(cfg) == RADEON_LOOP_BUILD and bool(cfg.get(LOOP_CONFIG_KEY))
+            and bool(env.get("STRATA_PROMPT_REPLICA")) and env.get("STRATA_PROMPT_FULL_KV") == "1"
+            and bool(cfg.get(MTP_CONFIG_KEY)) and cfg.get(MTP_MODE_KEY) != "off"
+            and cfg.get("mtp") is not False and not cfg.get("batch"))
+
+
 def loop_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
     """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
     if build not in ALL_BUILDS:

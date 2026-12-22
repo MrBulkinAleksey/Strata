@@ -13008,7 +13008,7 @@ def clear_prompt_replica(cfg):
     """Do not carry the local two-card visibility mask into another GPU mode."""
     env = cfg.get("env") or {}
     if env.get("STRATA_PROMPT_REPLICA"):
-        for key in ("STRATA_PROMPT_REPLICA", "STRATA_PROMPT_FULL_KV", "HIP_VISIBLE_DEVICES"):
+        for key in ("STRATA_PROMPT_REPLICA", "STRATA_PROMPT_FULL_KV", "STRATA_REPLICA_INDEX", "HIP_VISIBLE_DEVICES"):
             env.pop(key, None)
 
 
@@ -13032,20 +13032,24 @@ def qwen4_local_split(a, backend, amd, cfg):
         resident = flag_value(args, "--kv-resident")
         compatible = (cfg.get(qwen4_family.MTP_CONFIG_KEY) and cfg.get("mtp") is not False
                       and cfg.get(qwen4_family.MTP_MODE_KEY) != "off"
-                      and not cfg.get(qwen4_family.LOOP_CONFIG_KEY)
+                      and ("--loop-adapter" not in args or cfg.get(qwen4_family.LOOP_CONFIG_KEY))
                       and not any(cfg.get(k) for k in ("batch", "split_serve", "replicas", "gpu_roles"))
-                      and not set(args).intersection({"--batch", "--layer-split", "--peer-device", "--loop-adapter", "--draft"})
+                      and not set(args).intersection({"--batch", "--layer-split", "--peer-device", "--draft"})
                       and "--native" in args and flag_value(args, "--kv") == "int8"
                       and flag_value(args, "--prefill") == "4096"
                       and resident and resident.isdecimal() and int(resident) > 0)
         if compatible:
-            engine = root / "hybrid" / "long" / "strata"
+            variant = "loop" if cfg.get(qwen4_family.LOOP_CONFIG_KEY) else "long"
+            engine = root / "hybrid" / variant / "strata"
             # One logical decode device prevents the server adding --layer-split.
             # HIP still sees the suffix replica as device 1.
             cfg.pop("layer_split", None)
+            cut = 28 if cfg.get(qwen4_family.LOOP_CONFIG_KEY) else 24
             cfg.setdefault("env", {}).update(HIP_VISIBLE_DEVICES=",".join(map(str, ids)),
-                                              STRATA_PROMPT_REPLICA="24", STRATA_PROMPT_FULL_KV="1")
-            ok(f"Hybrid prefill: GPU {ids[0]} + GPU {ids[1]} (24/16), full suffix KV, decode on GPU {ids[0]}")
+                                              STRATA_PROMPT_REPLICA=str(cut), STRATA_PROMPT_FULL_KV="1")
+            if cfg.get(qwen4_family.LOOP_CONFIG_KEY):
+                cfg["env"]["STRATA_REPLICA_INDEX"] = "auto"
+            ok(f"Hybrid prefill: GPU {ids[0]} + GPU {ids[1]} ({cut}/{40-cut}), full suffix KV, decode on GPU {ids[0]}")
         else:
             warn("Hybrid prefill unavailable for these settings. Using the regular layer split.")
             split = "auto"
@@ -13330,6 +13334,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     def finish_gguf(config):
         clean(config)
         qwen4_local_split(a, backend, amd, config)
+        if loop_on and model == qwen4_family.RADEON_LOOP_BUILD and backend == "hip":
+            if not qwen4_family.radeon_loop_config(config):
+                fail("Local Radeon Loop needs the adapter, hybrid prefill, streamed INT8 KV and MTP.")
 
     write_setup_config(cfg_path, cfg, adopted_cfg, explicit_args(a), after_carry=finish_gguf)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
@@ -13338,7 +13345,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: {qwen4_family.FAMILY})")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS}" + ("" if qwen4_family.loop_ready(model, backend) else " (Coming soon.)") + " Change it with --loop on|off")
+    say(f"  Loop:             {'on' if loop_path is not None else 'off'}. {qwen4_family.LOOP_WORDS}" + ("" if loop_path is not None or qwen4_family.loop_ready(model, backend) else " (Coming soon.)") + " Change it with --loop on|off")
     say(f"  Effort:           {qwen4_family.EFFORT_WORDS[effort]} by default (how much it thinks; a request can ask the other way); change it with --effort off|low|high|xhigh")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     if a.no_start:
@@ -14362,7 +14369,12 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
                 say(f"  {i}) {line}")
             model = menu[int(ask("Which build?", [str(i) for i in range(1, len(menu) + 1)], str(menu.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
-    loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
+    local_loop = (getattr(a, "loop", None) == "on" and backend == "hip"
+                  and model == qwen4_family.RADEON_LOOP_BUILD and getattr(a, "gpus", None)
+                  and not getattr(a, "_roles", None) and not getattr(a, "layer_split", None)
+                  and mtp_mode != "off"
+                  and [card["arch"] for card in amd_parse_gpus(a.gpus, amd)] == ["gfx1100", "gfx1200"])
+    loop_on = local_loop or qwen4_loop_wanted(a, model, backend)
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)
     if kv_note:
         warn(kv_note)

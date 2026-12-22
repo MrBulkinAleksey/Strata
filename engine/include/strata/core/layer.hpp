@@ -382,6 +382,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                         const std::shared_ptr<SharedKvArena>& shared_arena = nullptr,
                         std::shared_ptr<SharedKvBinding>* shared_binding = nullptr,
                         int32_t shared_layer_idx = -1);
+// A non-shared, non-elastic layer with an externally owned pooled index.
+// The caller supplies (max_cells / idx_block + 2) * idx_key_dim floats.
+uint64_t qsa_state_init_external_index(const ModelGeometry& g, int64_t max_cells, void* base,
+                                       QsaState& st, const QsaState* share_rope, float* index);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

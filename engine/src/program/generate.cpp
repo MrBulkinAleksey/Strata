@@ -119,6 +119,8 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
+#include "strata/core/replica_select.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
@@ -7825,7 +7827,22 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
     std::unique_ptr<PromptReplica> replica;
     if (const char* h = std::getenv("STRATA_PROMPT_REPLICA"); h && std::atoi(h)>0) {
-        const int cut = std::atoi(h);
+        int cut = std::atoi(h);
+#ifdef STRATA_WITH_LOOP
+        const auto& adapter = strata::kernels::loop_adapter();
+        if (adapter.loaded()) {
+            // A replica is a one-way pipeline. Keep every visit to the
+            // recurrent core on GPU 0 and send only completed rows to GPU 1.
+            if (!adapter.dual_coda || adapter.core_end + adapter.coda_lora_layers != g.n_layers ||
+                adapter.num_passes != 2 || adapter.coda_sel != "universal" || g.qsa_interval != 4) {
+                std::fprintf(stderr, "hybrid: expected Qwen4 universal two-pass Loop with a complete coda\n");
+                return 1;
+            }
+            cut = std::max(cut, (adapter.core_end + 3) / 4 * 4);
+            std::fprintf(stderr, "hybrid: Loop core [%d,%d) on GPU0, suffix [%d,%lld) on GPU1, MTP on GPU0\n",
+                         adapter.core_start, adapter.core_end, cut, (long long)g.n_layers);
+        }
+#endif
         int visible = 0, current = -1;
         if (cudaGetDeviceCount(&visible) != cudaSuccess || visible < 2 ||
             cudaGetDevice(&current) != cudaSuccess || current != 0) {
@@ -7841,6 +7858,12 @@ int main(int argc, char** argv) {
         st.dev=1; st.lb=cut; st.le=g.n_layers;
         strata::core::OnDevice on(st.dev);
         if (!load_stage_weights(st,st.lb,st.le,true)) return 1;
+#ifdef STRATA_WITH_LOOP
+        if (adapter.loaded() && !strata::kernels::loop_adapter_replicate(err)) {
+            std::fprintf(stderr, "hybrid: GPU1 Loop upload failed: %s\n", err.c_str());
+            return 1;
+        }
+#endif
         strata::core::NativeDense::set_layer_range(0,(int)g.n_layers);
     }
 #endif
@@ -9144,11 +9167,21 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr)) != cudaSuccess) {
+        strata::core::ExternalIndices external_indices;
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S) && defined(STRATA_WITH_LOOP)
+        if (replica && !main_skv_ptr && strata::kernels::loop_adapter().loaded() && o.kv == "int8") {
+            replica->place_indices(g, o.max_context);
+            external_indices = replica->indices;
+        }
+#endif
+        const auto session_size = strata::core::session_bytes(g, o.max_context, K, 0, hi0, main_skv_ptr);
+        if (external_indices.bytes() >= session_size ||
+            cudaMalloc(&sbuf, session_size - external_indices.bytes()) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, main_skv_ptr) == 0) {
+        if (strata::core::session_init_indexed(g, o.max_context, K, sbuf, ss, 0, hi0, main_skv_ptr,
+                                               external_indices) == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
@@ -24145,6 +24178,9 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+            if (replica) ++replica->selector.request_id;
+#endif
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
@@ -26190,6 +26226,23 @@ int main(int argc, char** argv) {
                            : false;
             };
 #endif
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+            // Freeze the decision before checkpoint cuts. The final prompt token
+            // counts towards the request even when consumed by the first window.
+            const int64_t replica_rows = n - read_from;
+            const int64_t replica_min = replica ? replica->minimum(read_from) : 0;
+            // Request-local only. A matching position in another branch is
+            // insufficient evidence that the recurrent state is still current.
+            int64_t helper_end = -1;
+            auto prefill_mode = [&](const char* reason, int64_t q, int64_t count) {
+                if (!replica) return;
+                std::printf("PREFILL_MODE %s %lld %lld %lld %lld\n", reason, (long long)q, (long long)count,
+                            (long long)replica_min, (long long)replica_rows);
+                std::fflush(stdout);
+                std::fprintf(stderr, "hybrid: request_new=%lld threshold=%lld offset=%lld rows=%lld mode=%s\n",
+                             (long long)replica_rows, (long long)replica_min, (long long)q, (long long)count, reason);
+            };
+#endif
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
@@ -26825,6 +26878,10 @@ int main(int argc, char** argv) {
                     bool run_ok;
                     if (!co_set.empty() && !co_tried && admit_slot >= 0 && req_imgs.empty()) {
                         co_tried = true;
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+                        helper_end = -1;
+                        prefill_mode("co_read", q, r - q);
+#endif
                         run_ok = co_run(q, r, e);
                     } else {
 #ifdef STRATA_WITH_LOOP
@@ -26833,18 +26890,34 @@ int main(int argc, char** argv) {
                                                 think_before(q));
 #endif
 #if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
-                        if (replica && q==0 && r>=8192 && replica->accepts(r) && !planned && req_imgs.empty() && !conc_read && !kvg.on && !ss.shared_kv && use_mtp
+                        const char* skip = !replica ? "disabled" :
+                            !req_imgs.empty() ? "images" :
+                            planned ? "planned" :
+                            conc_read ? "concurrent" :
+                            kvg.on ? "kv_guard" :
+                            ss.shared_kv ? "shared_kv" :
+                            !use_mtp ? "no_mtp" :
 #ifdef STRATA_HAVE_DFLASH2
-                            && !use_df2
+                            use_df2 ? "dflash" :
 #endif
+                            !replica->accepts(r - q) ? "capacity" :
+                            q && !replica->incremental(ss) ? "kv_layout" :
+                            replica_rows < replica_min ? "below_threshold" : nullptr;
+                        const bool carry = q > 0 && helper_end == q;
+                        helper_end = -1; // only a successful dual read can re-arm this
+                        prefill_mode(skip ? skip : carry ? "dual_carry" : q ? "dual_cached" : "dual_fresh", q, r - q);
+                        if (!skip) {
 #ifdef STRATA_WITH_LOOP
-                            && !req_la.loaded()
+                            replica->loop_passes = req_loop_passes;
+                            replica->loop_omega = req_loop_cd_omega;
+                            replica->loop_thinking = req_loop_cd_thinking;
+                            replica->loop_initial = think_before(q);
 #endif
-                            )
-                            run_ok=replica->read(sp,ss,g,ids.data(),r,e);
-                        else
+                            run_ok = replica->read(sp, ss, g, ids.data(), q, r, carry, e);
+                            if (run_ok) helper_end = r;
+                        } else
 #endif
-                        run_ok = sp.run(ids.data() + q, r - q, q, e);
+                            run_ok = sp.run(ids.data() + q, r - q, q, e);
                     }
                     if (run_ok && q == 0 && sp.kva_floor() > 0) {   // KVA approximated the start of this prompt: remember which tokens
                         kva_floors.note(ids.data(), sp.kva_floor());
@@ -27990,11 +28063,20 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+            prefill_mode(at == n - 1 ? "reuse" : "begin", at, 0);
+#endif
             bool shared_kv_oom_abort = false;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
+#if defined(STRATA_USE_HIP) && defined(STRATA_HAVE_Q4S)
+                if (win) {
+                    helper_end = -1;
+                    prefill_mode("windows", at, to - at);
+                }
+#endif
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;

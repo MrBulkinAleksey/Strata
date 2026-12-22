@@ -125,6 +125,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/core/replica_select.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -3297,7 +3298,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
                         int32_t* const st_sel = step_tree_attn_ + tb * kStepCount;
                         qsa_tree_fill_sel_steps(step_ + tb * kStepCount, st_sel, d_tree_anc_, n, s, ns);
-                        if (sel_long_) {
+                        if (sel_long_ && !replica_select) {
                             qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
                                                   max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         } else {
@@ -3308,7 +3309,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                            EPS, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, st_sel,
                                                            d_tree_anc_, n, max_blocks_, s, rope_scaling(),
                                                            scores_ + (size_t) tb * max_blocks_, ns);
-                        if (sel_long_) {
+                        if (sel_long_ && !replica_select) {
                             qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, st_sel, n, max_blocks_,
                                                 cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
                         } else {
@@ -3320,7 +3321,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #endif
-                    if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
+                    if (sel_long_ && replica_select && G == 1 && !tree_rec_ && !next_ && !batch_rec_ &&
+                        replica_select->record(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                                               step_ + tb * kStepCount, n, max_blocks_, cap_, s,
+                                               sel_ + (size_t) tb * cap_, ns)) return;
+                    if (sel_long_ && !replica_select) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
@@ -5541,6 +5546,7 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
 }
 
 bool Verifier::handoff_failed(std::string& err) const {
+    if (replica_select && replica_select->failed(err)) return true;
     if (herr_h_ == nullptr || *(const volatile uint32_t*) herr_h_ == 0) return false;
     err = "verify: layer split: the hand-off into layer " + std::to_string(lb_) + " did not arrive within " +
           std::to_string(g_split_wait_ns / 1000000ull) + " ms (STRATA_SPLIT_WAIT_MS); the window was not used. "
@@ -5561,7 +5567,7 @@ bool Verifier::chain_overlap() const {
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     prelaunched_ = 0;
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
+    sel_long_ = (replica_select || select_long_on()) && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
     if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -5691,6 +5697,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
     if (T > kVerifyMaxT && (next_ != nullptr || lb_ > 0)) { err = "verify: windows past 8 tokens need one stage"; return false; }
+    if (replica_select && replica_select->failed(err)) return false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -5703,7 +5710,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // STRATA_SELECT_LONG: the select kernels this window's context pays off with (the same on every stage)
-    sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;
+    sel_long_ = (replica_select || select_long_on()) && pos0 + T >= select_long_at() ? 1 : 0;
     if (!capture(T, err)) return false;
     if (has_active_tree()) {
         if (!capture_commit_tree(err)) return false;

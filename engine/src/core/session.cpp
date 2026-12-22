@@ -176,8 +176,21 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
+    return session_init_indexed(g, max_cells, k, base, s, layer_lo, layer_hi, shared_kv, {});
+}
+
+uint64_t session_init_indexed(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base,
+                              SessionState& s, int64_t layer_lo, int64_t layer_hi,
+                              const SharedKvSessionConfig* shared_kv, const ExternalIndices& indices) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    if (indices.count) {
+        if (shared_kv || !indices.base || g.idx_block <= 0 || g.qsa_interval <= 0 ||
+            indices.count < 0 || indices.first < layer_lo / g.qsa_interval ||
+            indices.first > layer_hi / g.qsa_interval - indices.count ||
+            indices.stride != uint64_t(max_cells / g.idx_block + 2) * g.idx_key_dim * sizeof(float) ||
+            indices.stride % SESSION_STATE_ALIGN != 0) return 0;
+    }
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -255,7 +268,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true);
     const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest - indices.bytes() : 0);
 #ifdef STRATA_WITH_LOOP
     const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
@@ -270,10 +283,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     std::shared_ptr<SharedKvBinding> binding;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         const QsaState* rope_src = j == 0 ? ext_rope : &s.qsa_states[s.qsa_ord0];
-        if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
-                           s.qsa_states[s.qsa_ord0 + j], rope_src, 0,
-                           ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
-                           ext_kv ? (int32_t) j : -1) == 0) {
+        const int64_t ordinal = s.qsa_ord0 + j;
+        const bool remote = ordinal >= indices.first && ordinal - indices.first < indices.count;
+        const uint64_t span = (j ? rest : first) - (remote ? indices.stride : 0);
+        const uint64_t carved = remote
+            ? qsa_state_init_external_index(g, max_cells, qp, s.qsa_states[ordinal], rope_src,
+                  indices.base + (ordinal - indices.first) * (indices.stride / sizeof(float)))
+            : qsa_state_init(g, max_cells, qp, s.qsa_states[ordinal], rope_src, 0,
+                             ext_kv ? shared_kv->arena : nullptr, ext_kv ? &binding : nullptr,
+                             ext_kv ? (int32_t) j : -1);
+        qp += span;
+        if (!carved || (indices.count && carved > span)) {
             for (int64_t r = 0; r < j; ++r) qsa_kv_host_release(s.qsa_states[s.qsa_ord0 + r]);
             return 0;
         }

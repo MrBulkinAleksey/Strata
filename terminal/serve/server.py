@@ -1208,7 +1208,32 @@ class StrataEngine:
         slot_busy = self.slot_busy                      # this process's (a restart makes new ones)
         log = getattr(self, "log", None)                # retain this process's log across a restart
         line = None
+        self.prefill_mode = None
         for line in proc.stdout:
+            if line.startswith("PREFILL_MODE "):
+                fields = line.split()
+                if self.proc is proc and len(fields) in (5, 6):
+                    try:
+                        start, rows, minimum = map(int, fields[2:5])
+                        total = int(fields[5]) if len(fields) == 6 else None
+                    except ValueError:
+                        continue
+                    segment = dict(reason=fields[1], start=start, rows=rows)
+                    if total is None:  # Older engines send the largest segment only.
+                        self.prefill_mode = dict(segment, minimum=minimum)
+                    elif fields[1] in ("begin", "reuse"):
+                        self.prefill_mode = dict(segment, minimum=minimum, total=total,
+                                                 segments=[], segment_count=0, dual_rows=0)
+                    elif self.prefill_mode and "segments" in self.prefill_mode:
+                        # Publish immutable snapshots. Keep bounded detail for the
+                        # monitor, while the engine log retains every decision.
+                        prev = self.prefill_mode
+                        largest = segment if rows > prev["rows"] else {}
+                        self.prefill_mode = dict(
+                            prev, **largest, segment_count=prev["segment_count"] + 1,
+                            dual_rows=prev["dual_rows"] + (rows if fields[1].startswith("dual_") else 0),
+                            segments=prev["segments"] + [segment] if len(prev["segments"]) < 64 else prev["segments"])
+                continue
             # stderr already reaches the log; native ERR diagnostics use the protocol pipe.
             if line.startswith("ERR ") and log not in (None, subprocess.DEVNULL):
                 try:
@@ -4510,7 +4535,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
     for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
-        env[str(k)] = str(v)
+        if k == "STRATA_REPLICA_INDEX" and os.environ.get(k) in ("off", "auto", "host"):
+            env[k] = os.environ[k]  # one-run override of the local Radeon profile
+        else:
+            env[str(k)] = str(v)
     setup_lanecell_dropped(cfg, env)                 # 0.2.34: an older setup's STRATA_ATTN_LANECELL=1 (780M / 890M switch set) is not passed on
     qwen4_kind.with_exact_default_env(cfg, env)     # a .strata build on a matched Strix Halo / a gfx1100: the engine's EXACT switches (a name of the person's in the environment or the config wins, =0 too)
     hip_graph_env.with_gfx103_graph_env(cfg, env)    # 0.2.34: an engine on an RX 6000 card (gfx103x): the HIP runtime's graph segment scheduling off (a name of the person's wins)
@@ -5932,6 +5960,9 @@ class Service:
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
+        mode = getattr(self.engine, "prefill_mode", None)
+        if isinstance(mode, dict):
+            tel["now"] = dict(tel["now"], prefill_mode=mode)
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
@@ -6692,6 +6723,7 @@ class Service:
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
+        prefill_passes = []
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
@@ -6827,6 +6859,8 @@ class Service:
                         yield "event", ev
                     pass_n = 0      # (the passes of this request sent so far)
                     while True:
+                        prefill_before = getattr(self.engine, "prefill_mode", None)
+                        passes_before = len(prefill_passes)
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         held = hold_end is not None and budget is not None
@@ -6963,6 +6997,11 @@ class Service:
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
+                            # Capture this pass before a reasoning continuation
+                            # replaces its telemetry with a shorter prompt.
+                            mode = getattr(self.engine, "prefill_mode", None)
+                            if not par and isinstance(mode, dict) and mode is not prefill_before:
+                                prefill_passes.append(mode)
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
@@ -6973,6 +7012,7 @@ class Service:
                                 nf_retried = True
                                 # the retry reads from token 0: its DONE, not this one's, says what was reused
                                 del segments[segments_before:]
+                                del prefill_passes[passes_before:]
                                 print("[strata] the engine's logits became non-finite before the first token (#879); it "
                                       "dropped its cached state: sending the request again once", flush=True)
                                 continue
@@ -7229,6 +7269,10 @@ class Service:
                                 record["ling32"] = ling32_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
                             if getattr(self.engine, "nemochonk_engine", False) is True:     # NemoChonk-Nano-95B-A7B: the same, serve/nemochonk_kind.py stats_view
                                 record["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), last, getattr(self.engine, "stat", None))["last_request"]
+                            if prefill_passes:
+                                record["prefill_mode"] = prefill_passes[0]
+                                if len(prefill_passes) > 1:
+                                    record["prefill_continuations"] = prefill_passes[1:]
                             self.history.append(record)
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
@@ -10258,7 +10302,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
         # A one-run GPU override must also disable the saved HIP prompt replica.
         if (cfg.get("env") or {}).get("STRATA_PROMPT_REPLICA"):
-            for key in ("STRATA_PROMPT_REPLICA", "STRATA_PROMPT_FULL_KV", "HIP_VISIBLE_DEVICES"):
+            for key in ("STRATA_PROMPT_REPLICA", "STRATA_PROMPT_FULL_KV", "STRATA_REPLICA_INDEX", "HIP_VISIBLE_DEVICES"):
                 cfg["env"].pop(key, None)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     supplied_args = argv if argv is not None else sys.argv[1:]

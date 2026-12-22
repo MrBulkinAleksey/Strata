@@ -11,3 +11,5 @@
 #radeon-panel .warm svg {stroke:var(--st-warn)}
 #radeon-panel dl {display:grid;grid-template-columns:1fr auto;gap:5px 8px;margin:0;padding-top:10px;border-top:1px solid var(--st-line);font-size:14px}
 #radeon-panel dd {text-align:right;margin:0}
+#radeon-panel details {margin-top:6px;max-height:18rem;overflow:auto;line-height:1.6}
+#radeon-panel summary {cursor:pointer;color:var(--st-accent-text)}

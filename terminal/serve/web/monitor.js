@@ -86,7 +86,7 @@ async function showDetail() {
 async function refresh() {
   try {
     const [status, history, metrics] = await Promise.all([api("/v1/status"), api("/api/requests"), api("/metrics").catch(() => null)]);
-    globalThis.renderRadeons?.(metrics?.hardware, metrics?.history);
+    globalThis.renderRadeons?.(metrics?.hardware, metrics?.history, metrics?.requests);
     state = status; records = history.requests;
     status.loaded = history.loaded; status.auto_load = history.auto_load;
     if (selected && !records.some(r => r.id === selected)) {

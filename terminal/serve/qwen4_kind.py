@@ -395,7 +395,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     main_env_override = {qwen4_family.QWEN4_ON_MAIN_ENV: "1"} if main_conv else renv
-    if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file, env=main_env_override):       # the GGUF build's / main-route Loop is on: no --mtp
+    radeon_loop = qwen4_family.radeon_loop_config(cfg)
+    if radeon_loop and not Path(str(loop_file)).is_file():
+        raise ValueError(f"Missing local Radeon Loop adapter: {loop_file}")
+    if not radeon_loop and qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file, env=main_env_override):       # the GGUF build's / main-route Loop is on: no --mtp
         had = "--mtp" in args or bool(mtp) or df2_active
         if df2_active:
             from strata_control import drafting
@@ -430,7 +433,9 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args.append("--batch-mtp")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
-    if not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
+    if radeon_loop and ("--mtp" not in args or df2_active):
+        raise ValueError("Local Radeon Loop needs the Qwen4 MTP runtime.")
+    if not radeon_loop and not qwen4_family.loop_ready(build, backend, env=main_env_override):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
         if loop or any(f in args for f in qwen4_family.ALL_LOOP_FLAGS):
             args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
             if announce:
@@ -795,7 +800,7 @@ def loop_on_in_start(cfg: dict | None, args: list) -> bool:
     if not (cfg or {}).get(qwen4_family.LOOP_CONFIG_KEY):
         return False
     build = qwen4_family.build_of_config(cfg, list(args or []))
-    return bool(build) and qwen4_family.loop_ready(build, (cfg or {}).get("backend") or "cuda")
+    return qwen4_family.radeon_loop_config(cfg) or (bool(build) and qwen4_family.loop_ready(build, (cfg or {}).get("backend") or "cuda"))
 
 
 def with_loop_hipblaslt_env(cfg: dict | None, args: list, env: dict, *, windows: bool | None = None, announce: bool = True) -> dict:
@@ -893,7 +898,7 @@ def loop_direct_default(cfg: dict | None) -> bool:
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     main_env = qwen4_family.saved_route_env(cfg)
-    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend"), env=main_env)
+    return qwen4_family.radeon_loop_config(cfg) or (bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend"), env=main_env))
 
 
 

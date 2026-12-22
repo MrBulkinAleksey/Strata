@@ -1187,11 +1187,11 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     return align_up16(n) + 256;
 }
 
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+static uint64_t qsa_state_init_impl(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells,
                         const std::shared_ptr<SharedKvArena>& shared_arena,
                         std::shared_ptr<SharedKvBinding>* shared_binding,
-                        int32_t shared_layer_idx) {
+                        int32_t shared_layer_idx, float* external_index) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -1368,7 +1368,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    if (idx_vmm) {
+    if (external_index) {
+        st.idx_pooled = st.idx_pooled_allocation = external_index;
+        st.idx_pooled_allocation_bytes = (size_t) p.pooled_rows * s.idx_dim * sizeof(float);
+    } else if (idx_vmm) {
         st.idx_pooled = idx_vmm_ptr;
         st.idx_pooled_allocation = st.idx_pooled;
         st.idx_pooled_allocation_bytes = (size_t) ((uint64_t) p.pooled_rows * (uint64_t) s.idx_dim * sizeof(float));
@@ -1513,6 +1516,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     cudaDeviceSynchronize();
     return c.used;
+}
+
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
+                        const QsaState* share_rope, int64_t ring_cells,
+                        const std::shared_ptr<SharedKvArena>& shared_arena,
+                        std::shared_ptr<SharedKvBinding>* shared_binding,
+                        int32_t shared_layer_idx) {
+    return qsa_state_init_impl(g, max_cells, base, st, share_rope, ring_cells, shared_arena,
+                               shared_binding, shared_layer_idx, nullptr);
+}
+
+uint64_t qsa_state_init_external_index(const ModelGeometry& g, int64_t max_cells, void* base,
+                                       QsaState& st, const QsaState* share_rope, float* index) {
+    if (!index || g_slot_kv_elastic || g_kv_elastic) return 0;
+    return qsa_state_init_impl(g, max_cells, base, st, share_rope, 0, nullptr, nullptr, -1, index);
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
