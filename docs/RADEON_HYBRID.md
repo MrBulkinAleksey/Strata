@@ -15,12 +15,13 @@ launcher expects the following build layout with ROCm in `/opt/rocm`.
 
 ```bash
 cmake -S engine -B build-dual -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_Q4S=ON \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_Q4S=ON \
   -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
   -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
   -DCMAKE_HIP_ARCHITECTURES='gfx1100;gfx1200'
 cmake --build build-dual --target strata
 install -Dm755 build-dual/strata build-dual/hybrid/long/strata
+install -Dm755 build-dual/strata build-dual/hybrid/loop/strata
 ./setup.sh --setup --gpus 0,1 --port 1234 --host 127.0.0.1
 ```
 

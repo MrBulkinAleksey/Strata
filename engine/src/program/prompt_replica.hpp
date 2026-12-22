@@ -1,6 +1,7 @@
 // Optional HIP Qwen4 prompt-only suffix. The main GPU keeps a complete decode cache.
 #include "replica_worker.hpp"
 struct PromptReplica {
+    explicit PromptReplica(const strata::execution::RuntimePolicy& config) : stage(config) {}
     ReplicaWorker selector;
     cudaStream_t upload_stream = nullptr;
     float* second = nullptr;

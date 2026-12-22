@@ -50,6 +50,26 @@ class HybridSetup(unittest.TestCase):
                           "STRATA_PROMPT_FULL_KV", "STRATA_SPEC_COST", "CUSTOM")], ["0,1", "24", "1", "1", "kept"])
         self.assertEqual(server.helper_gpus(c, env), [(1, "prompt replica")])
 
+    def test_hybrid_loop_preserves_saved_effort(self):
+        family = setup.qwen4_family
+        loop_engine = self.dual / "hybrid/loop/strata"
+        loop_engine.parent.mkdir()
+        loop_engine.touch(mode=0o755)
+        self.a.loop = self.a.mtp = "on"
+        self.cfg.update(arch=family.ARCH, effort="low", backend="hip")
+        self.cfg[family.LOOP_CONFIG_KEY] = "adapter"
+        tag = self.cfg["model_name"]
+        previous = self.root / f"strata-{tag}.json"
+        previous.write_text(json.dumps(dict(self.cfg, effort="high")))
+        with patch.object(setup, "home", return_value=self.root):
+            saved = setup.write_qwen4_setup_config(self.a, tag, self.cfg, None, True, finish=self.apply)
+        c = json.loads(saved.read_text())
+        self.assertEqual(c["effort"], "high")
+        self.assertTrue(family.radeon_loop_config(c))
+        self.assertEqual(c["exe"], str(loop_engine))
+        self.assertEqual(c["env"]["STRATA_PROMPT_REPLICA"], "28")
+        self.assertEqual(c["env"]["STRATA_REPLICA_INDEX"], "auto")
+
     def test_overrides(self):
         for gpus, split, mtp in [("0,1", "30", True), ("1,0", None, True), ("0,1", None, False),
                                   (None, None, True)]:
