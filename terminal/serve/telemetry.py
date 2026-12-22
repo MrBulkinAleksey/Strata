@@ -316,7 +316,9 @@ class _Amd:
             for key, path in self.extra_temps.items():
                 value = self._int(path)
                 out[key] = value / 1000 if value is not None else None
-            out["fan_rpm"] = self._int(os.path.join(self.hwmon, "fan1_input"))
+            rpm = self._int(os.path.join(self.hwmon, "fan1_input"))
+            if rpm is not None:
+                out["fan_rpm"] = rpm
             p = self._int(os.path.join(self.hwmon, "power1_average"))
             if p is None:
                 p = self._int(os.path.join(self.hwmon, "power1_input"))
