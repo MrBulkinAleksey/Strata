@@ -209,6 +209,15 @@ class Qwen4Wave1Tests(unittest.TestCase):
         win_hip = qwen4_kind._with_a2_prefill_default(cfg_hip, list(cfg_hip["args"]), engine_version="0.1.94", platform="win32", archs=["gfx1100"], announce=False)
         self.assertEqual(win_hip[win_hip.index("--prefill") + 1], "7168")
 
+    def test_a2_keeps_the_configured_chunk_for_a_radeon_prompt_replica(self):
+        args = ["--native", "m.gguf", "--prefill", "4096"]
+        cfg = {"arch": qwen4_family.ARCH, "backend": "hip", "args": args}
+        hybrid = {**cfg, "env": {"STRATA_PROMPT_REPLICA": "24", "STRATA_PROMPT_FULL_KV": "1"}}
+        self.assertEqual(qwen4_kind._with_a2_prefill_default(hybrid, args, platform="linux", announce=False), args)
+        with mock.patch.dict("os.environ", {"STRATA_PROMPT_REPLICA": "0"}):
+            automatic = qwen4_kind._with_a2_prefill_default(cfg, args, platform="linux", announce=False)
+        self.assertEqual(automatic[automatic.index("--prefill") + 1], "auto")
+
     def test_a25_container_pins_bundled_engine(self):
         with mock.patch.dict("os.environ", {"STRATA_CONTAINER": "1"}, clear=False):
             with mock.patch.object(shape_engine, "newest_version", return_value="0.1.96"):

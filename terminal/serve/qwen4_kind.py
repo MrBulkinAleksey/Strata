@@ -564,7 +564,8 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | Non
 
     * NVIDIA >= 12 GB, Radeon Linux, Strix Halo, DGX Spark -> ``auto``
     * RX 6000 / RX 7000 Windows -> ``7168``
-    * < 12 GB, Arc, Mac, .strata tiers, parallel > 1, older engines, or user-typed ``--prefill`` -> unchanged.
+    * Keep the configured chunk for a Radeon prompt replica, cards under 12 GB, Arc, Mac,
+      .strata tiers, parallel > 1, older engines, or user-typed ``--prefill``.
     """
     if not is_qwen4(cfg) or is_strata_build(cfg):
         return args
@@ -605,6 +606,11 @@ def _with_a2_prefill_default(cfg: dict, args: list, *, engine_version: str | Non
         if gib is not None and gib >= 11.5:
             new_val = "auto"
     elif be == "hip":
+        from strata_control import drafting
+        replica_cut = drafting.merged_env(cfg).get("STRATA_PROMPT_REPLICA", "").strip()
+        if replica_cut.isdecimal() and int(replica_cut) > 0:
+            # The primary card's auto sizing cannot budget the helper's prefill buffers.
+            return args
         if is_linux or any(a.startswith("gfx115") for a in a_set):
             new_val = "auto"
         elif is_win and any(a.startswith(("gfx103", "gfx110")) for a in a_set):
