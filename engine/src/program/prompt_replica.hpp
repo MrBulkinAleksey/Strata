@@ -77,17 +77,26 @@ struct PromptReplica {
                      peer_indices ? "shared on GPU1 via P2P" : "GPU1 prefill with mapped RAM mirror for GPU0");
     }
 
+    void release_indices() {
+        if (host_indices) (void)cudaFreeHost(host_indices);
+        if (peer_indices) {
+            strata::core::OnDevice on(stage.dev);
+            (void)cudaFree(peer_indices);
+        }
+        host_indices = peer_indices = nullptr;
+        indices = {};
+    }
+
     ~PromptReplica() {
         selector.close();
         if (upload_stream) (void)cudaStreamDestroy(upload_stream);
         if (second) (void)cudaFree(second);
-        if (host_indices) (void)cudaFreeHost(host_indices);
         if (staging) (void)cudaFree(staging);
         if (rows) (void)cudaFreeHost(rows);
         if (state_buf) (void)cudaFreeHost(state_buf);
         strata::core::OnDevice on(stage.dev);
         if (stage.stream) (void)cudaStreamDestroy(stage.stream);
-        if (peer_indices) (void)cudaFree(peer_indices);
+        release_indices();
         if (session_buf) (void)cudaFree(session_buf);
         if (stage.arena) (void)cudaFree(stage.arena);
     }

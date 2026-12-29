@@ -38,6 +38,7 @@ class HybridSetup(unittest.TestCase):
         setup.qwen4_local_split(self.a, "hip", self.cards, cfg)
 
     def test_roundtrip(self):
+        self.cfg.update(setup.qwen4_card_keys(self.a, self.cards[0], multi=self.cards))
         p = self.root / "model.json"
         p.write_text(json.dumps({"env": {"STRATA_PROMPT_REPLICA": "24", "HIP_VISIBLE_DEVICES": "0,1",
                                           "CUSTOM": "kept"}}))
